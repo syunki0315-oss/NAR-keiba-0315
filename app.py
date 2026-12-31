@@ -175,16 +175,32 @@ def fetch_nar_win_odds(race_id: str) -> dict[int, float]:
                 soup = BeautifulSoup(r.content, "lxml")
                 for tr in soup.select("tr.HorseList"):
                     uma_el = tr.select_one("td.Num.Txt_C, td[class*='Umaban']")
-                    odds_el = tr.select_one("td.Odds.Txt_R span, td.Odds span, td.Odds")
                     uma_txt = uma_el.get_text(strip=True) if uma_el else ""
-                    odds_txt = odds_el.get_text(strip=True).replace(",", "") if odds_el else ""
-                    if uma_txt.isdigit():
-                        try:
-                            val = float(odds_txt)
-                            if val >= 1.0:
-                                result[int(uma_txt)] = val
-                        except ValueError:
-                            pass
+                    if not uma_txt.isdigit():
+                        continue
+
+                    # 人気セルの誤取得を防ぐため、Txt_R優先 ＋ 小数点付き(例: 12.3)のみ採用
+                    odds_txt = ""
+                    el = tr.select_one("td.Odds.Txt_R span") or tr.select_one("td.Odds.Txt_R")
+                    if el:
+                        cand = el.get_text(strip=True).replace(",", "")
+                        if re.match(r"^\d+\.\d+$", cand):
+                            odds_txt = cand
+
+                    if not odds_txt:
+                        for td in tr.select("td.Odds"):
+                            cls = " ".join(td.get("class", []))
+                            if "People" in cls or "Popular" in cls:
+                                continue
+                            cand = td.get_text(strip=True).replace(",", "")
+                            if re.match(r"^\d+\.\d+$", cand):
+                                odds_txt = cand
+                                break
+
+                    if odds_txt:
+                        val = float(odds_txt)
+                        if val >= 1.0:
+                            result[int(uma_txt)] = val
         except Exception:
             pass
 
