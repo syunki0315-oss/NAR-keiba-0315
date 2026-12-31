@@ -121,40 +121,74 @@ def fetch_day_races(yyyymmdd: str) -> list[dict]:
 
 
 def fetch_nar_win_odds(race_id: str) -> dict[int, float]:
-    """地方競馬の単勝オッズをAPIから取得試行（発売前は空を返す）"""
-    url = "https://nar.netkeiba.com/api/api_get_nar_odds.html"
-    params = {
-        "pid": "api_get_nar_odds",
-        "input": "UTF-8",
-        "output": "json",
-        "race_id": race_id,
-        "type": "1",
-        "action": "init",
-        "compress": "0",
-    }
-    headers = {
-        **HEADERS,
-        "Referer": f"https://nar.netkeiba.com/race/shutuba.html?race_id={race_id}",
-    }
+    """地方競馬の単勝オッズをオッズページ(type=b1)から直接取得（発売前は空を返す）"""
+    result: dict[int, float] = {}
+
+    # 1. 地方専用の単勝・複勝オッズページ（HTML直書き）から取得
+    url = f"https://nar.netkeiba.com/odds/index.html?type=b1&race_id={race_id}"
     try:
-        r = requests.get(url, params=params, headers=headers, timeout=10)
-        if r.status_code != 200:
-            return {}
-        data = r.json()
-        odds_block = data.get("data", {}).get("odds", {}).get("1", {})
-        result = {}
-        if isinstance(odds_block, dict):
-            for k, v in odds_block.items():
-                if isinstance(v, list) and v:
-                    try:
-                        val = float(v[0])
+        r = requests.get(url, headers=HEADERS, timeout=12)
+        if r.status_code == 200:
+            soup = BeautifulSoup(r.content, "lxml")
+            block = soup.select_one("#odds_tan_block") or soup
+
+            # パターンA: span[id^="odds-1_"] から取得
+            for sp in block.select("span[id^='odds-1_']"):
+                m = re.search(r"odds-1_(\d+)", sp.get("id", ""))
+                if not m:
+                    continue
+                umaban = int(m.group(1))
+                txt = sp.get_text(strip=True).replace(",", "")
+                try:
+                    val = float(txt)
+                    if val >= 1.0:
+                        result[umaban] = val
+                except ValueError:
+                    pass
+
+            # パターンB: テーブルの各行から馬番と単勝オッズを抽出
+            if not result:
+                for tr in block.select("tr"):
+                    tds = [td.get_text(strip=True) for td in tr.select("td")]
+                    if len(tds) < 4:
+                        continue
+                    uma_candidates = [int(x) for x in tds[:3] if x.isdigit() and 1 <= int(x) <= 18]
+                    odds_candidates = [
+                        float(x.replace(",", ""))
+                        for x in tds[2:]
+                        if re.match(r"^\d{1,4}(?:,\d{3})*\.\d$", x)
+                    ]
+                    if uma_candidates and odds_candidates:
+                        umaban = uma_candidates[-1]
+                        val = odds_candidates[0]
                         if val >= 1.0:
-                            result[int(k)] = val
-                    except (ValueError, TypeError):
-                        pass
-        return result
+                            result[umaban] = val
     except Exception:
-        return {}
+        pass
+
+    # 2. 確定済みの過去レースでオッズページが空なら結果ページから補完
+    if not result:
+        res_url = f"https://nar.netkeiba.com/race/result.html?race_id={race_id}"
+        try:
+            r = requests.get(res_url, headers=HEADERS, timeout=12)
+            if r.status_code == 200:
+                soup = BeautifulSoup(r.content, "lxml")
+                for tr in soup.select("tr.HorseList"):
+                    uma_el = tr.select_one("td.Num.Txt_C, td[class*='Umaban']")
+                    odds_el = tr.select_one("td.Odds.Txt_R span, td.Odds span, td.Odds")
+                    uma_txt = uma_el.get_text(strip=True) if uma_el else ""
+                    odds_txt = odds_el.get_text(strip=True).replace(",", "") if odds_el else ""
+                    if uma_txt.isdigit():
+                        try:
+                            val = float(odds_txt)
+                            if val >= 1.0:
+                                result[int(uma_txt)] = val
+                        except ValueError:
+                            pass
+        except Exception:
+            pass
+
+    return result
 
 
 def scrape_shutuba(race_id: str, race_date_str: str) -> tuple[dict, pd.DataFrame]:
@@ -252,7 +286,7 @@ def scrape_shutuba(race_id: str, race_date_str: str) -> tuple[dict, pd.DataFrame
         # オッズ（API優先 -> HTMLのspan）
         win_odds = api_odds.get(umaban, np.nan)
         if np.isnan(win_odds):
-            o_txt = txt_by_sel([f"span#odds-1_{umaban:02d}", "td.Popular span", "td.Txt_R span"])
+            o_txt = txt_by_sel([f"span#odds-1_{umaban:02d}"]).replace(",", "")
             try:
                 v = float(o_txt)
                 if v >= 1.0:
